@@ -1,0 +1,148 @@
+name: Windows 16 GiB - installed application reporting check, no accounts
+'on':
+  push:
+    branches: ['qa/terminal-t7st87nW']
+permissions:
+  contents: write
+jobs:
+  capacity:
+    runs-on: windows-2022
+    timeout-minutes: 27
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Confirm x64 hardware and request an installer-only temporary download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $cs=Get-CimInstance Win32_ComputerSystem
+          $o=Get-CimInstance Win32_OperatingSystem
+          $ram=[math]::Round($cs.TotalPhysicalMemory/1MB)
+          Write-Host "::notice title=Machine::$($o.Caption) build=$($o.BuildNumber) ramMiB=$ram cpus=$($cs.NumberOfLogicalProcessors)"
+          if ($ram -lt 15872 -or $ram -gt 16448 -or $env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Incorrect host' }
+          if ((Test-Path "$env:APPDATA\MT Manager") -or (Test-Path "$env:LOCALAPPDATA\Programs\MT Manager") -or (Get-Process -Name MTManager,terminal,terminal64 -ErrorAction SilentlyContinue)) {throw 'Expected empty profile'}
+          # Protect the short-lived single-file download link in transit. No repository write key or account information is used.
+          $rsa=[Security.Cryptography.RSA]::Create(3072)
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\download-key.bin",$rsa.ExportPkcs8PrivateKey())
+          $pub=[Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())
+          $hdr=@{Authorization="Bearer $env:GH_TOKEN"}
+          $dst="https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/installer-public-key.der"
+          $entry=@{message="Publish this runner's disposable public key [skip ci]";content=$pub;branch=$env:GITHUB_REF_NAME} | ConvertTo-Json
+          $null=Invoke-RestMethod $dst -Method Put -Headers $hdr -ContentType 'application/json' -Body $entry
+          $rsa.Dispose()
+      - name: Download the hash-pinned installer directly from GitHub
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $api="https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/installer-link.bin?ref=qa/package-t7st87nW"
+          $envelope=$null
+          for ($i=0; $i -lt 44; $i++){
+            try {
+              $envelope=(Invoke-RestMethod $api -Headers @{Authorization="Bearer $env:GH_TOKEN"} -TimeoutSec 7).content
+              if ($envelope){break}
+            } catch {}
+            Start-Sleep 4
+          }
+          if (!$envelope){throw 'Installer link not delivered'}
+          $rsa=[Security.Cryptography.RSA]::Create()
+          $file="$env:RUNNER_TEMP\download-key.bin"
+          try {
+            $read=0
+            $rsa.ImportPkcs8PrivateKey([IO.File]::ReadAllBytes($file),[ref]$read)
+            $url=[Text.Encoding]::UTF8.GetString($rsa.Decrypt([Convert]::FromBase64String($envelope),[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
+            $u=[uri]$url
+            if ($u.Scheme -ne 'https' -or $u.Host -ne 'raw.githubusercontent.com' -or !$u.AbsolutePath.EndsWith('.exe')){throw 'Wrong origin'}
+            $client=[Net.Http.HttpClient]::new()
+            for($i=0;$i -lt 4;$i++){
+              $resp=$client.GetAsync($u).GetAwaiter().GetResult()
+              Write-Host "::notice title=Binary::HTTP $([int]$resp.StatusCode)"
+              if($resp.IsSuccessStatusCode){break}
+              Start-Sleep -Seconds 4
+            }
+            if(!$resp.IsSuccessStatusCode){throw 'Transfer error'}
+            $body=$resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+            [IO.File]::WriteAllBytes("$pwd\Setup.exe",$body)
+            $client.Dispose()
+          } catch {throw 'Installer retrieval failed'} finally { $rsa.Dispose();[IO.File]::Delete($file) }
+          if((Get-FileHash .\Setup.exe).Hash -ne '282c03a016f6ebe7c25d7eedfae857e55a6cda68849a789a7a8c9758f2466ed2'){Write-Host '::notice title=Binary::hash mismatch';throw 'Installer verification failed'}
+          Write-Host '::notice title=Installer::Verified requested binary SHA-256'
+      - name: Install using the Windows wizard and confirm a responsive installed application
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          Add-Type -Namespace Native -Name Wizard -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr param, IntPtr data);
+          '@
+          $setup=Start-Process .\Setup.exe -PassThru
+          for ($i=0;$i -lt 100;$i++) { $setup.Refresh();if ($setup.MainWindowHandle -ne 0){break}; Start-Sleep -Milliseconds 400 }
+          if($setup.MainWindowTitle -notmatch 'MetaFactory'){throw 'Wrong wizard'}
+          $null=$setup.WaitForInputIdle(10000);Start-Sleep -Seconds 1
+          $null=[Native.Wizard]::PostMessage($setup.MainWindowHandle,256,[IntPtr]13,[IntPtr]1)
+          $null=[Native.Wizard]::PostMessage($setup.MainWindowHandle,257,[IntPtr]13,[IntPtr]1)
+          $exe="$env:LOCALAPPDATA\Programs\MT Manager\MTManager.exe"
+          for ($i=0;$i -lt 120;$i++) {
+            $app=Get-Process MTManager -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match 'MetaFactory' } | Select-Object -First 1
+            if($app -and $app.Responding){break}
+            Start-Sleep -Milliseconds 500
+          }
+          if(!$app -or !$app.Responding){throw 'Installed application not responding'}
+          if((Get-FileHash $exe).Hash -ne '48975a7a476fabb806a356d98f96ac069e4992069c9b624d4a00ef08be4291ae'){throw 'App hash mismatch'}
+          $version=[Reflection.AssemblyName]::GetAssemblyName($exe).Version
+          $reg=(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MTManager').DisplayVersion
+          Write-Host "::notice title=Installed::Assembly=$version registry=$reg wizard=OK app=responding"
+          $null=$app.CloseMainWindow()
+          if(!$app.WaitForExit(20000)){throw 'Setup app not closed'}
+          Copy-Item $exe "$pwd\MTManager.exe"
+      - name: Verify that the installed System Check writes the separate report in an empty profile
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          @'
+          using System;
+          using System.IO;
+          using System.Windows.Forms;
+          using System.Reflection;
+          using System.Threading;
+          using MTManager;
+          static class Check {
+            [STAThread] static int Main(string[] args) {
+              try {
+                string dir=Path.Combine(args[0],"CleanMeter");
+                if(Directory.Exists(dir))return 1;
+                AppPaths.DataDirOverride=dir;
+                Directory.CreateDirectory(dir);
+                string root=Directory.CreateDirectory(Path.Combine(dir,"copies")).FullName;
+                Application.EnableVisualStyles();
+                var assembly=typeof(Account).Assembly;
+                assembly.GetType("MTManager.Theme").GetMethod("Init",BindingFlags.Static|BindingFlags.Public).Invoke(null,null);
+                var type=assembly.GetType("MTManager.MainForm");
+                var settings=new Settings{BaseDir=root,AutoStart=false};
+                using(var main=(Form)Activator.CreateInstance(type,new object[]{settings,new AccountStore()})){
+                  main.Show();
+                  for(int i=0;i<60;i++){Application.DoEvents();Thread.Sleep(30);}
+                  var task=(System.Threading.Tasks.Task)type.GetMethod("StartSystemCheck",BindingFlags.Instance|BindingFlags.NonPublic).Invoke(main,null);
+                  for(int i=0;i<1600 && !task.IsCompleted;i++){Application.DoEvents();Thread.Sleep(30);}
+                  if(!task.IsCompleted || task.IsFaulted || task.IsCanceled)return 2;
+                  string report=Path.Combine(dir,"demo-live-check.txt");
+                  if(!File.Exists(report))return 3;
+                  string rows=File.ReadAllText(report);
+                  foreach(var expected in new[]{"Peak simultaneous verified=0","MT4 tracked=0 live-now=0 stable-600s-now=0","MT5 tracked=0 live-now=0 stable-600s-now=0"})
+                    if(!rows.Contains(expected))return 4;
+                  if(!File.Exists(Path.Combine(dir,"emergency-system-check.txt"))) return 5;
+                  Console.WriteLine("::notice title=Check::separate-report=yes emergency-report=yes empty-profile=confirmed no-false-live=yes broker-accounts=not-tested");
+                  Environment.Exit(0);return 0;
+                }
+              }catch(Exception e){Console.WriteLine("::notice title=Problem::"+e.GetBaseException().GetType().Name);return 6;}
+            }
+          }
+          '@ | Set-Content -Encoding UTF8 Check.cs
+          $compiler="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $compiler /nologo /codepage:65001 /r:MTManager.exe /out:Check.exe Check.cs
+          if ($LASTEXITCODE) {throw 'Build failed'}
+          & .\Check.exe $env:RUNNER_TEMP
+          if ($LASTEXITCODE) {throw "Diagnostic check failed $LASTEXITCODE"}
