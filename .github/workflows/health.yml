@@ -1,0 +1,180 @@
+name: Windows 16 GiB - native 50 + 50 terminal capacity, no account data
+'on':
+  push:
+    branches: ['qa/terminal-GMrwMdr3']
+permissions:
+  contents: write
+jobs:
+  capacity:
+    runs-on: windows-2022
+    timeout-minutes: 27
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Confirm x64 hardware and request an installer-only temporary download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $cs=Get-CimInstance Win32_ComputerSystem
+          $o=Get-CimInstance Win32_OperatingSystem
+          $ram=[math]::Round($cs.TotalPhysicalMemory/1MB)
+          Write-Host "::notice title=Machine::$($o.Caption) build=$($o.BuildNumber) ramMiB=$ram cpus=$($cs.NumberOfLogicalProcessors)"
+          if ($ram -lt 15872 -or $ram -gt 16448 -or $env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Incorrect host' }
+          if ((Test-Path "$env:APPDATA\MT Manager") -or (Test-Path "$env:LOCALAPPDATA\Programs\MT Manager") -or (Get-Process -Name MTManager,terminal,terminal64 -ErrorAction SilentlyContinue)) {throw 'Expected empty profile'}
+          # Protect the short-lived single-file download link in transit. No repository write key or account information is used.
+          $rsa=[Security.Cryptography.RSA]::Create(3072)
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\download-key.bin",$rsa.ExportPkcs8PrivateKey())
+          $pub=[Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())
+          $hdr=@{Authorization="Bearer $env:GH_TOKEN"}
+          $dst="https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/installer-public-key.der"
+          $entry=@{message="Publish this runner's disposable public key [skip ci]";content=$pub;branch=$env:GITHUB_REF_NAME} | ConvertTo-Json
+          $null=Invoke-RestMethod $dst -Method Put -Headers $hdr -ContentType 'application/json' -Body $entry
+          $rsa.Dispose()
+      - name: Download the hash-pinned installer directly from GitHub
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $api="https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents/installer-link.bin?ref=qa/package-GMrwMdr3"
+          $envelope=$null
+          for ($i=0; $i -lt 44; $i++){
+            try {
+              $envelope=(Invoke-RestMethod $api -Headers @{Authorization="Bearer $env:GH_TOKEN"} -TimeoutSec 7).content
+              if ($envelope){break}
+            } catch {}
+            Start-Sleep 4
+          }
+          if (!$envelope){throw 'Installer link not delivered'}
+          $rsa=[Security.Cryptography.RSA]::Create()
+          $file="$env:RUNNER_TEMP\download-key.bin"
+          try {
+            $read=0
+            $rsa.ImportPkcs8PrivateKey([IO.File]::ReadAllBytes($file),[ref]$read)
+            $url=[Text.Encoding]::UTF8.GetString($rsa.Decrypt([Convert]::FromBase64String($envelope),[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
+            $u=[uri]$url
+            if ($u.Scheme -ne 'https' -or $u.Host -ne 'raw.githubusercontent.com' -or !$u.AbsolutePath.EndsWith('.exe')){throw 'Wrong origin'}
+            $client=[Net.Http.HttpClient]::new()
+            $body=$client.GetByteArrayAsync($u).GetAwaiter().GetResult()
+            [IO.File]::WriteAllBytes("$pwd\Setup.exe",$body)
+            $client.Dispose()
+          } catch {throw 'Installer retrieval failed'} finally { $rsa.Dispose();[IO.File]::Delete($file) }
+          if((Get-FileHash .\Setup.exe).Hash -ne 'c59ae4703b637e1080afd5ec421ccdcd8e671481e196cc8a9970b57ba8e9a766'){throw 'Installer verification failed'}
+          Write-Host '::notice title=Installer::Verified requested binary SHA-256'
+      - name: Install using the Windows wizard and confirm a responsive installed application
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          Add-Type -Namespace Native -Name Wizard -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr param, IntPtr data);
+          '@
+          $setup=Start-Process .\Setup.exe -PassThru
+          for ($i=0;$i -lt 100;$i++) { $setup.Refresh();if ($setup.MainWindowHandle -ne 0){break}; Start-Sleep -Milliseconds 400 }
+          if($setup.MainWindowTitle -notmatch 'MetaFactory'){throw 'Wrong wizard'}
+          $null=$setup.WaitForInputIdle(10000);Start-Sleep -Seconds 1
+          $null=[Native.Wizard]::PostMessage($setup.MainWindowHandle,256,[IntPtr]13,[IntPtr]1)
+          $null=[Native.Wizard]::PostMessage($setup.MainWindowHandle,257,[IntPtr]13,[IntPtr]1)
+          $exe="$env:LOCALAPPDATA\Programs\MT Manager\MTManager.exe"
+          for ($i=0;$i -lt 120;$i++) {
+            $app=Get-Process MTManager -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match 'MetaFactory' } | Select-Object -First 1
+            if($app -and $app.Responding){break}
+            Start-Sleep -Milliseconds 500
+          }
+          if(!$app -or !$app.Responding){throw 'Installed application not responding'}
+          if((Get-FileHash $exe).Hash -ne '1d4edf8c2e022dca6dfc4ab0da095fe172c0a0163322f55900cb65f7ceffb50a'){throw 'App hash mismatch'}
+          $version=[Reflection.AssemblyName]::GetAssemblyName($exe).Version
+          $reg=(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MTManager').DisplayVersion
+          Write-Host "::notice title=Installed::Assembly=$version registry=$reg wizard=OK app=responding"
+          $null=$app.CloseMainWindow()
+          if(!$app.WaitForExit(20000)){throw 'Setup app not closed'}
+          Copy-Item $exe "$pwd\MTManager.exe"
+      - name: Install signed MetaTrader 4 and 5 from their vendor
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          function Confirm-Vendor([string]$path){
+            if (!(Test-Path -LiteralPath $path)){return $false}
+            try{$s=Get-AuthenticodeSignature -FilePath $path; return ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(?i)CN="?MetaQuotes\b')}catch{return $false}
+          }
+          foreach($v in 4,5){
+            $url=if($v -eq 5){'metaquotes.ltd/mt5/mt5setup.exe'}else{'pepperstone.group.limited/mt4/pepperstone4setup.exe'}
+            $exe="$env:RUNNER_TEMP\platform$v.exe"
+            Invoke-WebRequest "https://download.mql5.com/cdn/web/$url" -OutFile $exe -TimeoutSec 45 -MaximumRetryCount 2
+            if(!(Confirm-Vendor $exe)){throw 'Terminal installer not verified'}
+            $dest="D:\MFSource$v"
+            $p=Start-Process $exe -ArgumentList "/auto /path:`"$dest`"" -PassThru
+            $term=if($v -eq 4){'terminal.exe'}else{'terminal64.exe'}
+            $editor=if($v -eq 4){'metaeditor.exe'}else{'metaeditor64.exe'}
+            $f=$null
+            for($i=0;$i -lt 80;$i++){
+              Start-Sleep 2
+              $f=Get-ChildItem "$dest\$term","$env:ProgramFiles\*\$term","${env:ProgramFiles(x86)}\*\$term" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if($f -and (Confirm-Vendor $f.FullName) -and (Confirm-Vendor (Join-Path $f.DirectoryName $editor))){break}
+            }
+            if(!$f -or !(Confirm-Vendor $f.FullName) -or !(Confirm-Vendor (Join-Path $f.DirectoryName $editor))){throw 'Missing signed terminal or editor'}
+            "MF_BASE$v=$($f.DirectoryName)" >> $env:GITHUB_ENV
+            Write-Host "::notice title=Platform::MT$v version $($f.VersionInfo.FileVersion) signed"
+          }
+      - name: Verify the supported MT4 overflow component on the disposable machine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $setup="$env:RUNNER_TEMP\SandboxieSetup.exe"
+          Invoke-WebRequest 'https://github.com/sandboxie-plus/Sandboxie/releases/download/v1.19.2/Sandboxie-Plus-x64-v1.19.2.exe' -OutFile $setup -TimeoutSec 45 -MaximumRetryCount 2
+          if((Get-FileHash $setup).Hash -ne '5ae95088171a4b57fc0263add36a576e3218abc2ab2e93197d82b84f2892773d' -or (Get-AuthenticodeSignature $setup).Status -ne 'Valid'){throw 'Invalid package'}
+          $proc=Start-Process $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /TASKS=""' -PassThru
+          if(!$proc.WaitForExit(90000)){throw 'Setup timeout'}
+          Start-Sleep 4
+          Write-Host "::notice title=Isolation::Exit=$($proc.ExitCode) service=$((Get-Service -Name SbieSvc).Status)"
+      - name: Launch actual applications and measure response without signing in
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $compiler="$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $compiler /nologo /codepage:65001 /r:MTManager.exe /out:Capacity.exe Capacity.cs BatchProbe.cs CrashProbe.cs
+          if ($LASTEXITCODE) {throw 'Compile error'}
+          & .\Capacity.exe $env:RUNNER_TEMP
+          if ($LASTEXITCODE) {throw 'Capacity measurement interrupted'}
+      - name: Numeric window readings 1-10
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path .\Sample.txt) {Get-Content .\Sample.txt | Select-Object -First 10 | ForEach-Object {Write-Host $_}}
+      - name: Numeric window readings 11-20
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path .\Sample.txt) {Get-Content .\Sample.txt | Select-Object -Skip 10 -First 10 | ForEach-Object {Write-Host $_}}
+      - name: More readings if launch took over 5 minutes
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path .\Sample.txt) {Get-Content .\Sample.txt | Select-Object -Skip 20 -First 10 | ForEach-Object {Write-Host $_}}
+      - name: Report only platform and index of unanswered probes
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path .\Nonresponsive.txt) {Get-Content .\Nonresponsive.txt | ForEach-Object {Write-Host $_}}
+      - name: Check disk and aggregate journal error counts
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path .\Prepared.txt) {Get-Content .\Prepared.txt | ForEach-Object {Write-Host $_}}
+          foreach($v in 4,5){
+            $logs=0;$init=0;$bind=0;$stop=0;$ram=0
+            foreach($folder in (Get-ChildItem "$env:RUNNER_TEMP\Batch" -Directory -Filter "MT$v-*")){
+              $journal=Get-ChildItem "$($folder.FullName)\logs\*.log" -ErrorAction SilentlyContinue|Sort-Object LastWriteTimeUtc -Descending|Select-Object -First 1
+              if (!$journal){continue}
+              $logs++
+              $enc=if($v -eq 5){'unicode'}else{'ansi'}
+              $lines=(Get-Content -LiteralPath $journal.FullName -Tail 160 -Encoding $enc) -join ' '
+              if ($lines -match 'Initialization failed.{0,14}10042'){$init++}
+              if ($lines -match 'bind error.{0,180}10048'){$bind++}
+              if ($lines -match 'shutdown with 10053'){$stop++}
+              if ($lines -match 'cannot create|not enough memory|desktop heap'){$ram++}
+            }
+            Write-Host "::notice title=Journal::MT$v logs=$logs init10042=$init bind10048=$bind stop10053=$stop creationOrMemory=$ram"
+          }
