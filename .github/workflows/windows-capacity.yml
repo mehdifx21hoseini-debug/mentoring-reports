@@ -1,0 +1,33 @@
+name: Verify Windows runner memory
+on:
+  push:
+    branches: ['qa/windows-capacity-20261230-143728']
+permissions: {}
+jobs:
+  hardware:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    steps:
+      - name: Read OS, native CPU and RAM using Windows CIM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance -ClassName Win32_OperatingSystem
+          $cs = Get-CimInstance -ClassName Win32_ComputerSystem
+          $memory = @(Get-CimInstance -ClassName Win32_PhysicalMemory)
+          $installed = [math]::Round(($memory | Measure-Object -Property Capacity -Sum).Sum / 1MB)
+          $visible = [math]::Round($os.TotalVisibleMemorySize / 1024)
+          $physical = [math]::Round($cs.TotalPhysicalMemory / 1MB)
+          $available = [math]::Round($os.FreePhysicalMemory / 1024)
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          $logical = $cs.NumberOfLogicalProcessors
+          Write-Host "::notice title=Windows::$($os.Caption) | build $($os.BuildNumber) | native=$arch | logical CPUs=$logical | OS type=$($os.ProductType)"
+          Write-Host "::notice title=Memory::Installed=$installed MiB | physical=$physical MiB | OS visible=$visible MiB | available at sample=$available MiB"
+          if ($visible -lt 15872 -or $visible -gt 16448 -or [math]::Abs($physical - $visible) -gt 64 -or $available -le 0) { throw 'Windows did not report the expected 16 GiB configuration' }
+          if ($installed -gt 0 -and $installed -ne 16384) { throw 'The firmware memory size differs from 16 GiB' }
+          if ('${{ matrix.os }}' -eq 'windows-11-arm' -and ($arch -ne 'Arm64' -or $os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000)) { throw 'Unexpected desktop OS or architecture' }
+          if ('${{ matrix.os }}' -eq 'windows-2022' -and ($arch -ne 'X64' -or $os.ProductType -eq 1)) { throw 'Unexpected server OS or architecture' }
